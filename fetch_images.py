@@ -3,6 +3,7 @@ import os
 import ssl
 import struct
 import sys
+import time
 import urllib.parse
 import urllib.request
 
@@ -41,12 +42,12 @@ def set_params(url, updates):
     )
 
 
-def fetch(url, timeout=30):
+def fetch(url):
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     req = urllib.request.Request(url, headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+    with urllib.request.urlopen(req, context=ctx) as resp:
         return resp.read(), resp.headers.get("Content-Type", "?")
 
 
@@ -117,15 +118,52 @@ def next_index(folder):
     return highest + 1
 
 
-def save_images(name, urls, extra_params):
+def expand_range(urls, img_range):
+    if not img_range:
+        return urls
+    if len(urls) != 1:
+        sys.exit("--range works with exactly one URL")
+    try:
+        start, end = (int(part) for part in img_range.split("-", 1))
+    except ValueError:
+        sys.exit(f"--range expects START-END, got: {img_range}")
+    return [set_params(urls[0], {"img": str(i)}) for i in range(start, end + 1)]
+
+
+def build_grid_jobs(urls, ww_list, wc_list):
+    jobs = []
+    for url in urls:
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+        img = query.get("img", "x")
+        for ww in ww_list or [query.get("ww", "")]:
+            for wc in wc_list or [query.get("wc", "")]:
+                updates = {}
+                if ww:
+                    updates["ww"] = ww
+                if wc:
+                    updates["wc"] = wc
+                jobs.append((set_params(url, updates), f"{img}-{ww}-{wc}.png"))
+    return jobs
+
+
+def save_images(name, jobs, extra_params):
     folder = os.path.join("images", name)
     os.makedirs(folder, exist_ok=True)
     n = next_index(folder)
-    for url in urls:
+    for i, (url, filename) in enumerate(jobs):
+        if filename and os.path.exists(os.path.join(folder, filename)):
+            print(f"skip {os.path.join(folder, filename)} (exists)", flush=True)
+            continue
+        if i:
+            time.sleep(0.15)
         url = set_params(url, {"q": "100", **extra_params})
         data, content_type = fetch(url)
         fmt, dims = image_info(data)
-        path = os.path.join(folder, f"{n}.png")
+        if filename is None:
+            filename = f"{n}.png"
+            n += 1
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, filename)
         if fmt == "JPEG":
             try:
                 import io
@@ -142,8 +180,7 @@ def save_images(name, urls, extra_params):
             with open(path, "wb") as fh:
                 fh.write(data)
         dims_str = f"{dims[0]}x{dims[1]}" if dims else "unknown size"
-        print(f"saved {path}  [{fmt}, {dims_str}, {len(data)} bytes, {content_type}]")
-        n += 1
+        print(f"saved {path}  [{fmt}, {dims_str}, {len(data)} bytes, {content_type}]", flush=True)
 
 
 def parse_extra(pairs):
@@ -163,6 +200,12 @@ def main():
     parser.add_argument("--probe", metavar="URL", help="test size parameters on a URL")
     parser.add_argument("--param", action="append", metavar="KEY=VALUE",
                         help="extra query param to set on every fetch (repeatable)")
+    parser.add_argument("--range", dest="img_range", metavar="START-END",
+                        help="fetch img=START..END based on a single URL (e.g. 1-600)")
+    parser.add_argument("--ww", metavar="LIST",
+                        help="comma-separated window widths, e.g. 250,350,550")
+    parser.add_argument("--wc", metavar="LIST",
+                        help="comma-separated window centers, e.g. 50,100,150")
     parser.add_argument("name", nargs="?", help="target folder name under images/")
     parser.add_argument("urls", nargs="*", help="one or more image URLs")
     args = parser.parse_args()
@@ -172,7 +215,14 @@ def main():
         return
     if not args.name or not args.urls:
         parser.error("usage: fetch_images.py <name> <url> [<url> ...]")
-    save_images(args.name, args.urls, parse_extra(args.param))
+    urls = expand_range(args.urls, args.img_range)
+    if args.ww or args.wc:
+        ww_list = args.ww.split(",") if args.ww else []
+        wc_list = args.wc.split(",") if args.wc else []
+        jobs = build_grid_jobs(urls, ww_list, wc_list)
+    else:
+        jobs = [(url, None) for url in urls]
+    save_images(args.name, jobs, parse_extra(args.param))
 
 
 if __name__ == "__main__":
